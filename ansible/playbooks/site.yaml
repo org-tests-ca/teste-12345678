@@ -1,0 +1,12 @@
+
+---
+
+## `templates/aap-project/skeleton/ansible/playbooks/site.yml`
+
+- name: Hello from Backstage + AAP
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Print hello
+      debug:
+        msg: "Olá do projeto teste-12345678 via AAP!"

@@ -1,0 +1,10 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: teste-12345678
+  description: teste-12345678
+spec:
+  type: service
+  owner: default/guests
+  system: app
+  lifecycle: experimental

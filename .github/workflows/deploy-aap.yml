@@ -1,0 +1,199 @@
+name: Deploy to AAP
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch: {}
+
+jobs:
+  deploy:
+    # RECOMENDADO: self-hosted runner dentro da rede que acessa o AAP
+    # Crie um runner na sua VM Proxmox e dê o label "aap".
+    # Se quiser testar no hosted do GitHub, comente a linha abaixo e descomente a de baixo,
+    # mas não vai alcançar "aap.lab.local" a menos que exista túnel ou AAP público.
+    runs-on: [self-hosted, aap]
+    # runs-on: ubuntu-latest
+
+    env:
+      # URL vem do template
+      AAP_CONTROLLER: "https://aap.lab.local"
+      # Só 1 secret no repositório (o template cria automaticamente):
+      AAP_CONTROLLER_TOKEN: $
+
+      ORG_NAME: "Default"
+      INVENTORY_NAME: "teste-12345678"
+      PROJECT_NAME: "teste-12345678"
+      JT_NAME: "teste-12345678"
+
+      # *** IMPORTANTE: o esqueleto gera "site.yaml" ***
+      PLAYBOOK: "ansible/playbooks/site.yaml"
+
+      # opcionais
+      CREDENTIAL_ID: ""
+      EE_ID: ""
+
+      # hosts (uma por linha)
+      HOSTS: |
+        
+                localhost
+        
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pré-checagem (variáveis/secret)
+        run: |
+          if [ -z "$AAP_CONTROLLER_TOKEN" ]; then
+            echo "❌ Falta o secret AAP_CONTROLLER_TOKEN."
+            exit 1
+          fi
+          if [ -z "$AAP_CONTROLLER" ]; then
+            echo "❌ Falta a variável AAP_CONTROLLER (vem do template)."
+            exit 1
+          fi
+          echo "API: $AAP_CONTROLLER"
+
+      - name: Teste de conectividade ao AAP
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "-> Curl ping no AAP..."
+          if ! curl -skI "$AAP_CONTROLLER/api/v2/ping/"; then
+            echo "❌ Não foi possível alcançar $AAP_CONTROLLER a partir do runner."
+            echo "   Dicas:"
+            echo "   - Use runner self-hosted dentro da sua rede (Proxmox)."
+            echo "   - Ou crie túnel (cloudflared/Tailscale/WireGuard) ou exponha o AAP publicamente (com TLS)."
+            exit 1
+          fi
+          echo "OK, conectividade confirmada."
+
+      - name: Garantir recursos no AAP (org, inventory, hosts, project, job template)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api() {
+            local method="$1"; shift
+            local url="$1"; shift
+            curl -sk -X "$method" \
+              -H "Authorization: Bearer $AAP_CONTROLLER_TOKEN" \
+              -H "Content-Type: application/json" \
+              "$@" "$AAP_CONTROLLER${url}"
+          }
+
+          # 1) Organization
+          echo "==> Organization: $ORG_NAME"
+          ORG_ID=$(api GET "/api/v2/organizations/?name=$(printf %s "$ORG_NAME" | sed 's/ /%20/g')" \
+            | jq -r '.results[0].id // empty')
+          if [ -z "$ORG_ID" ]; then
+            ORG_ID=$(api POST "/api/v2/organizations/" \
+              --data "$(jq -nc --arg name "$ORG_NAME" '{name:$name}')" \
+              | jq -r '.id')
+            echo "Criada Organization id=$ORG_ID"
+          else
+            echo "Encontrada Organization id=$ORG_ID"
+          fi
+
+          # 2) Inventory
+          echo "==> Inventory: $INVENTORY_NAME"
+          INV_ID=$(api GET "/api/v2/inventories/?name=$(printf %s "$INVENTORY_NAME" | sed 's/ /%20/g')&organization=$ORG_ID" \
+            | jq -r '.results[0].id // empty')
+          if [ -z "$INV_ID" ]; then
+            INV_ID=$(api POST "/api/v2/inventories/" \
+              --data "$(jq -nc --arg name "$INVENTORY_NAME" --argjson org "$ORG_ID" '{name:$name, organization:$org}')" \
+              | jq -r '.id')
+            echo "Criado Inventory id=$INV_ID"
+          else
+            echo "Encontrado Inventory id=$INV_ID"
+          fi
+
+          # 3) Hosts
+          echo "==> Hosts"
+          while IFS= read -r H; do
+            [ -z "$H" ] && continue
+            H_TRIM="$(echo "$H" | xargs)"
+            [ -z "$H_TRIM" ] && continue
+            HID=$(api GET "/api/v2/hosts/?name=$(printf %s "$H_TRIM" | sed 's/ /%20/g')&inventory=$INV_ID" \
+              | jq -r '.results[0].id // empty')
+            if [ -z "$HID" ]; then
+              HID=$(api POST "/api/v2/hosts/" \
+                --data "$(jq -nc --arg name "$H_TRIM" --argjson inv "$INV_ID" '{name:$name, inventory:$inv}')" \
+                | jq -r '.id')
+              echo "  + host criado: $H_TRIM (id=$HID)"
+            else
+              echo "  = host existe: $H_TRIM (id=$HID)"
+            fi
+          done <<< "$HOSTS"
+
+          # 4) Project
+          echo "==> Project: $PROJECT_NAME"
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          PROJ_ID=$(api GET "/api/v2/projects/?name=$(printf %s "$PROJECT_NAME" | sed 's/ /%20/g')&organization=$ORG_ID" \
+            | jq -r '.results[0].id // empty')
+          if [ -z "$PROJ_ID" ]; then
+            PROJ_ID=$(api POST "/api/v2/projects/" \
+              --data "$(jq -nc \
+                --arg name "$PROJECT_NAME" \
+                --arg url "$REPO_URL" \
+                --arg branch "main" \
+                --argjson org "$ORG_ID" \
+                '{name:$name, organization:$org, scm_type:"git", scm_url:$url, scm_branch:$branch, allow_override:true}')" \
+              | jq -r '.id')
+            echo "Criado Project id=$PROJ_ID"
+          else
+            echo "Encontrado Project id=$PROJ_ID"
+          fi
+
+          # 5) SCM Update do Project
+          echo "==> Project update (SCM sync)"
+          api POST "/api/v2/projects/${PROJ_ID}/update/" | jq -r '.id // empty' || true
+
+          # 6) Job Template
+          echo "==> Job Template: $JT_NAME"
+          JT_ID=$(api GET "/api/v2/job_templates/?name=$(printf %s "$JT_NAME" | sed 's/ /%20/g')&project=$PROJ_ID&inventory=$INV_ID" \
+            | jq -r '.results[0].id // empty')
+
+          JT_PAYLOAD=$(jq -nc \
+            --arg name "$JT_NAME" \
+            --arg playbook "$PLAYBOOK" \
+            --argjson inv "$INV_ID" \
+            --argjson proj "$PROJ_ID" \
+            '{name:$name, job_type:"run", inventory:$inv, project:$proj, playbook:$playbook}')
+
+          if [ -n "$CREDENTIAL_ID" ]; then
+            if [[ "$CREDENTIAL_ID" =~ ^[0-9]+$ ]]; then
+              JT_PAYLOAD=$(echo "$JT_PAYLOAD" | jq --argjson cred "$CREDENTIAL_ID" '. + {credential:$cred}')
+            else
+              echo "Aviso: CREDENTIAL_ID não numérico, ignorando."
+            fi
+          fi
+
+          if [ -n "$EE_ID" ]; then
+            if [[ "$EE_ID" =~ ^[0-9]+$ ]]; then
+              JT_PAYLOAD=$(echo "$JT_PAYLOAD" | jq --argjson ee "$EE_ID" '. + {execution_environment:$ee}')
+            else
+              echo "Aviso: EE_ID não numérico, ignorando."
+            fi
+          fi
+
+          if [ -z "$JT_ID" ]; then
+            JT_ID=$(api POST "/api/v2/job_templates/" --data "$JT_PAYLOAD" | jq -r '.id')
+            echo "Criado Job Template id=$JT_ID"
+          else
+            echo "Encontrado Job Template id=$JT_ID (atualizando campos principais)"
+            api PATCH "/api/v2/job_templates/${JT_ID}/" --data "$JT_PAYLOAD" > /dev/null || true
+          fi
+
+          # 7) Launch
+          echo "==> Launch job template (id=$JT_ID)"
+          api POST "/api/v2/job_templates/${JT_ID}/launch/" | jq -r '.id // empty' || true
+
+      - name: Artefatos
+        if: always()
+        run: |
+          echo "Playbook:"
+          sed -n '1,120p' ansible/playbooks/site.yaml
+          echo
+          echo "Inventory:"
+          sed -n '1,120p' inventory/hosts.ini
